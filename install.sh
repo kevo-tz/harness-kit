@@ -7,6 +7,10 @@
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 ts="$(date +%Y%m%d-%H%M%S)"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT  # every temp file lives here, so none is left behind on error
+# A new temp file. With $1, it starts as a copy of $1 (content and mode), so replacing $1 with it keeps the mode;
+# without, it gets the usual 0644.
+new_tmp() { local f; f="$(mktemp "$work/tmp.XXXXXX")"; if [[ -n ${1:-} && -e $1 ]]; then cp -p "$1" "$f"; else chmod 0644 "$f"; fi; echo "$f"; }
 
 usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
@@ -74,12 +78,14 @@ if [[ $mode == uninstall ]]; then
     f="$base/agents/$a.md"; grep -q 'harness-kit' "$f" 2>/dev/null && { backup "$f"; rm -f "$f"; }
   done
   if [[ -f $settings ]]; then
-    tmp="$(mktemp)"; jq "$strip_jq" "$settings" > "$tmp" && replace_if_changed "$settings" "$tmp"
+    tmp="$(new_tmp "$settings")"; jq "$strip_jq" "$settings" > "$tmp" && replace_if_changed "$settings" "$tmp"
   fi
-  if [[ -f $memory ]]; then tmp="$(mktemp)"; cp -a "$memory" "$tmp"; edit_memory "$tmp"
+  if [[ -f $memory ]]; then tmp="$(new_tmp "$memory")"; edit_memory "$tmp"
     if [[ -f $tmp ]]; then replace_if_changed "$memory" "$tmp"; else backup "$memory"; rm -f "$memory"; fi; fi
   echo "Uninstalled from $base."
-  echo "Left in place (remove by hand if unwanted): model, advisorModel$([[ $scope == global ]] && echo ", permissions.defaultMode") in $settings."
+  if [[ $scope == global ]]; then
+    echo "Left in place (remove by hand if unwanted): model, advisorModel, permissions.defaultMode in $settings."
+  fi
   exit 0
 fi
 
@@ -91,7 +97,7 @@ for old in commit-gate.sh diff-hash.sh approve-diff.sh; do  # files from the pre
 done
 
 for a in verifier skeptic; do
-  out="$base/agents/$a.md"; new="$(mktemp)"
+  out="$base/agents/$a.md"; new="$(new_tmp)"
   python3 -I - "$src/.claude/agents/$a.md" "$agent_ref" > "$new" <<'PY'
 import sys
 text = open(sys.argv[1]).read().replace("{{HARNESS}}", sys.argv[2])
@@ -100,21 +106,27 @@ PY
   chmod 0644 "$new"; replace_if_changed "$out" "$new"
 done
 
-[[ -f $settings ]] || echo '{}' > "$settings"
-jq empty "$settings" 2>/dev/null || { echo "$settings is not valid JSON; fix it and re-run." >&2; exit 1; }
-tmp="$(mktemp)"
+# A missing or empty settings file is read as {} from a temp copy: the file itself is changed only by the final
+# move, after its backup, and a file the installer creates is never backed up.
+settings_in="$settings"
+if [[ ! -s $settings ]]; then settings_in="$(new_tmp)"; echo '{}' > "$settings_in"; fi
+jq empty "$settings_in" 2>/dev/null || { echo "$settings is not valid JSON; fix it and re-run." >&2; exit 1; }
+tmp="$(new_tmp "$settings")"
 jq --arg cmd "$hook_cmd" --argjson project "$([[ $scope == project ]] && echo true || echo false)" "$strip_jq"'
   | .hooks.PreToolUse   = ((.hooks.PreToolUse   // []) + [
       {matcher: "Bash",                         hooks: [{type: "command", command: ($cmd + " gate")}]},
       {matcher: "Edit|Write|MultiEdit|NotebookEdit", hooks: [{type: "command", command: ($cmd + " gate")}]}])
   | .hooks.SubagentStop = ((.hooks.SubagentStop // []) + [
       {hooks: [{type: "command", command: ($cmd + " record")}]}])
-  | .model = (.model // "sonnet")
-  | .advisorModel = (.advisorModel // "opus")
-  | if $project then . else .permissions.defaultMode = (.permissions.defaultMode // "auto") end
-' "$settings" > "$tmp" && replace_if_changed "$settings" "$tmp"
+  # Models and permission mode are user preferences: set them only globally, never in a repo, where they would
+  # override the user'"'"'s own choice for everyone who opens it.
+  | if $project then . else
+      .model = (.model // "sonnet")
+      | .advisorModel = (.advisorModel // "opus")
+      | .permissions.defaultMode = (.permissions.defaultMode // "auto") end
+' "$settings_in" > "$tmp" && replace_if_changed "$settings" "$tmp"
 
-tmp="$(mktemp)"; if [[ -f $memory ]]; then cp -a "$memory" "$tmp"; else chmod 0644 "$tmp"; fi
+tmp="$(new_tmp "$memory")"
 edit_memory "$tmp" "$src/CLAUDE.md"; replace_if_changed "$memory" "$tmp"
 
 # Old versions kept the marker in the repo and gitignored it; it now lives in .git/.
@@ -127,7 +139,7 @@ if [[ $scope == global ]]; then
   echo "  model: $(jq -r .model "$settings")  advisor: $(jq -r .advisorModel "$settings")  permissions: $(jq -r .permissions.defaultMode "$settings")"
   echo "  (existing values were kept; edit $settings to change them)"
 else
-  echo "  note: auto permission mode can only be set in user settings (install.sh --global), not per repo."
+  echo "  note: model, advisor and auto permission mode are user settings; set them with install.sh --global."
   echo "  Start with: cd $root && claude"
 fi
 echo "  Disable the commit gate for one session with: HARNESS_KIT=off claude"
