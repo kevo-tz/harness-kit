@@ -35,6 +35,11 @@ settings="$base/settings.json"
 mkdir -p "$base/hooks" "$base/agents"
 
 backup() { [[ -e $1 ]] && cp -a "$1" "$1.bak-$ts" && echo "  backup: $1.bak-$ts" || true; }
+# Move $2 over $1, backing $1 up first, only when the content differs; a missing $1 needs no backup.
+replace_if_changed() {  # $1 = target, $2 = new content file
+  if [[ -e $1 ]] && cmp -s "$1" "$2"; then rm -f "$2"; return; fi
+  backup "$1"; mv "$2" "$1"
+}
 
 # Drop our hook entries (and the old commit-gate.sh one) from a settings file, then tidy empties.
 strip_jq='
@@ -69,9 +74,10 @@ if [[ $mode == uninstall ]]; then
     f="$base/agents/$a.md"; grep -q 'harness-kit' "$f" 2>/dev/null && { backup "$f"; rm -f "$f"; }
   done
   if [[ -f $settings ]]; then
-    backup "$settings"; tmp="$(mktemp)"; jq "$strip_jq" "$settings" > "$tmp" && mv "$tmp" "$settings"
+    tmp="$(mktemp)"; jq "$strip_jq" "$settings" > "$tmp" && replace_if_changed "$settings" "$tmp"
   fi
-  [[ -f $memory ]] && { backup "$memory"; edit_memory "$memory"; }
+  if [[ -f $memory ]]; then tmp="$(mktemp)"; cp -a "$memory" "$tmp"; edit_memory "$tmp"
+    if [[ -f $tmp ]]; then replace_if_changed "$memory" "$tmp"; else backup "$memory"; rm -f "$memory"; fi; fi
   echo "Uninstalled from $base."
   echo "Left in place (remove by hand if unwanted): model, advisorModel$([[ $scope == global ]] && echo ", permissions.defaultMode") in $settings."
   exit 0
@@ -91,13 +97,11 @@ import sys
 text = open(sys.argv[1]).read().replace("{{HARNESS}}", sys.argv[2])
 print(text.rstrip() + "\n\n<!-- installed by harness-kit -->")
 PY
-  if [[ -e $out ]] && ! cmp -s "$new" "$out"; then backup "$out"; fi
-  mv "$new" "$out"; chmod 0644 "$out"
+  chmod 0644 "$new"; replace_if_changed "$out" "$new"
 done
 
 [[ -f $settings ]] || echo '{}' > "$settings"
 jq empty "$settings" 2>/dev/null || { echo "$settings is not valid JSON; fix it and re-run." >&2; exit 1; }
-backup "$settings"
 tmp="$(mktemp)"
 jq --arg cmd "$hook_cmd" --argjson project "$([[ $scope == project ]] && echo true || echo false)" "$strip_jq"'
   | .hooks.PreToolUse   = ((.hooks.PreToolUse   // []) + [
@@ -108,10 +112,10 @@ jq --arg cmd "$hook_cmd" --argjson project "$([[ $scope == project ]] && echo tr
   | .model = (.model // "sonnet")
   | .advisorModel = (.advisorModel // "opus")
   | if $project then . else .permissions.defaultMode = (.permissions.defaultMode // "auto") end
-' "$settings" > "$tmp" && mv "$tmp" "$settings"
+' "$settings" > "$tmp" && replace_if_changed "$settings" "$tmp"
 
-[[ -f $memory ]] && backup "$memory"
-edit_memory "$memory" "$src/CLAUDE.md"
+tmp="$(mktemp)"; if [[ -f $memory ]]; then cp -a "$memory" "$tmp"; else chmod 0644 "$tmp"; fi
+edit_memory "$tmp" "$src/CLAUDE.md"; replace_if_changed "$memory" "$tmp"
 
 # Old versions kept the marker in the repo and gitignored it; it now lives in .git/.
 if [[ $scope == project && -f $root/.gitignore ]] && grep -qxF '.claude/.skeptic-approved' "$root/.gitignore"; then
