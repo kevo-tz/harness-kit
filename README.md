@@ -15,7 +15,7 @@ The marker guard only stops writes to the marker file. File tools are blocked wh
 
 The fingerprint is `HEAD` + the tree `git add -A` would produce, so staging doesn't void approval but any edit, new file or commit does. The marker lives in `.git/`, so it is never committed.
 
-A session may be started in a folder that holds several repos (for example `~/Work`). The hook then finds the repo whose current fingerprint equals the one the skeptic reviewed, looking in the session folder and one or two levels below it, so approval can only land on the exact change that was reviewed.
+A session may be started in a folder that holds several repos (for example `~/Work`). The hook then finds the repo whose current fingerprint equals the one the skeptic reviewed, looking in the session folder and one or two levels below it. If none of those repos is at the reviewed `HEAD`, it also checks the linked worktrees of those repos and the repos beside the session's own repo (`~/Work/b` when the session is in `~/Work/a`). Approval still lands only on the repo whose `HEAD` and tree both match exactly what was reviewed.
 
 Tests: `python3 -m unittest discover -s tests -v`.
 

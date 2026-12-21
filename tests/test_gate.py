@@ -76,7 +76,9 @@ class Gate(unittest.TestCase):
         self.approve()
         for cmd in ['cd "$X" && git ci', "GIT_DIR=x git ci", 'cd "$X" && git mystery']:
             self.assertEqual(self.bash(cmd), 2, cmd)
-        for cmd in ['cd "$X" && git ls-tree HEAD', "GIT_DIR=x git cat-file -p HEAD", 'cd "$X" && ls']:
+        for cmd in ['cd "$X" && git ls-tree HEAD', "GIT_DIR=x git cat-file -p HEAD", 'cd "$X" && ls',
+                    'cd "$X" && git ls-remote --heads origin main', 'cd "$X" && git reflog -1',
+                    'cd "$X" && git fetch -q --prune && git branch -a']:
             self.assertEqual(self.bash(cmd), 0, cmd)
 
     def test_a_crash_inside_the_gate_blocks_a_possible_commit_only(self):
