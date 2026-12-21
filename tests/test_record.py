@@ -174,6 +174,33 @@ class Record(unittest.TestCase):
         self.run_record(self.a, verdict("approved", hk.fingerprint(self.a)))
         self.assertTrue(hk.is_approved(self.a))
 
+    def test_a_review_of_a_sibling_repo_is_recorded_from_the_other_repo(self):
+        out = self.run_record(self.a, verdict("approved", hk.fingerprint(self.b)))  # session sits in app
+        self.assertIn(self.b, out)
+        self.assertTrue(hk.is_approved(self.b))
+        self.assertFalse(hk.is_approved(self.a))
+
+    def test_a_review_of_a_linked_worktree_is_recorded_from_the_main_checkout(self):
+        wt = os.path.join(self.parent, "wt-elsewhere", "app-wt")
+        os.makedirs(os.path.dirname(wt))
+        sh(self.a, "git", "worktree", "add", "-q", "-b", "side", wt)
+        with open(os.path.join(wt, "a.txt"), "w") as f:
+            f.write("worktree change\n")
+        sh(wt, "git", "commit", "-q", "-am", "side")
+        with open(os.path.join(wt, "a.txt"), "a") as f:
+            f.write("pending\n")
+        self.run_record(self.a, verdict("approved", hk.fingerprint(wt)))
+        self.assertTrue(hk.is_approved(wt))
+        self.assertFalse(hk.is_approved(self.a))
+
+    def test_a_sibling_with_the_same_head_but_another_tree_is_not_approved(self):
+        fp = hk.fingerprint(self.b)
+        with open(os.path.join(self.b, "a.txt"), "w") as f:
+            f.write("edited after the review\n")
+        out = self.run_record(self.a, verdict("approved", fp))
+        self.assertIn("differs", out)
+        self.assertFalse(hk.is_approved(self.b))
+
     def test_a_stale_fingerprint_records_nothing(self):
         fp = hk.fingerprint(self.a)
         with open(os.path.join(self.a, "a.txt"), "w") as f:

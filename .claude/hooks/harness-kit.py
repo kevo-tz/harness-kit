@@ -10,7 +10,8 @@ Subcommands:
            working tree, approval is recorded for exactly that change. A
            session started in a folder that is not a repo (a parent of several
            repos) works too: the repo is the one, in or one or two levels
-           below the session folder, whose current fingerprint equals REVIEWED.
+           below the session folder, whose current fingerprint equals REVIEWED;
+           failing that, a linked worktree or a repo beside the session's repo.
            The final message comes from `last_assistant_message`, or from the
            transcript in `agent_transcript_path` when the harness sends only that.
            A transcript without a VERDICT line yet is re-read for up to
@@ -46,7 +47,13 @@ OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super
 BUILTINS = {"status", "diff", "log", "show", "add", "rm", "mv", "restore", "branch", "switch",
             "checkout", "fetch", "pull", "push", "rev-parse", "ls-files", "grep", "blame", "config",
             "stash", "tag", "remote", "init", "clone", "reset", "worktree", "merge", "rebase", "ls-tree",
-            "cat-file", "rev-list", "describe", "show-ref", "for-each-ref", "merge-base", "help", "version"}
+            "cat-file", "rev-list", "describe", "show-ref", "for-each-ref", "merge-base", "help", "version",
+            # More read-only or non-committing subcommands, so they are not taken for commit aliases when the
+            # repo is unknown (cd "$X" && git ls-remote ...).
+            "ls-remote", "symbolic-ref", "var", "name-rev", "cherry", "shortlog", "whatchanged", "reflog",
+            "count-objects", "fsck", "verify-commit", "verify-tag", "check-ignore", "check-attr", "check-ref-format",
+            "diff-tree", "diff-index", "diff-files", "range-diff", "archive", "format-patch", "request-pull",
+            "apply", "clean", "gc", "maintenance", "sparse-checkout", "bundle", "difftool"}
 
 
 def log(text):
@@ -376,6 +383,25 @@ def child_repos(folder, depth=2):
     return found
 
 
+def nearby_roots(roots, cwd):
+    """Repos beside the session's: the linked worktrees of `roots`, and when `cwd` is inside a repo, the repos
+    next to that repo (one level, as in ~/Work/a beside ~/Work/b). Used only when no repo in or below `cwd`
+    has the reviewed HEAD; a match still needs the exact HEAD and tree, so a wrong repo is never approved."""
+    found = []
+    for root in roots:
+        out = git(["worktree", "list", "--porcelain"], root, check=False)
+        found += [line[9:] for line in out.splitlines() if line.startswith("worktree ")]
+    own = repo_root(cwd)
+    if own:
+        found += child_repos(os.path.dirname(own), depth=1)
+    nearby = []
+    for path in found:
+        root = repo_root(path) if os.path.isdir(path) else None
+        if root and root not in roots and root not in nearby:
+            nearby.append(root)
+    return nearby
+
+
 def candidate_roots(cwd):
     """The repo of `cwd` first, then the repos below it, without duplicates."""
     roots = []
@@ -449,6 +475,8 @@ def record(data):
     reviewed_fp = reviewed[0] if len(set(reviewed)) == 1 else None  # REVIEWED lines must agree
     reviewed_head = reviewed_fp.split(":")[0] if reviewed_fp else None
     same_head = [r for r in roots if reviewed_head and head_of(r) == reviewed_head]
+    if reviewed_head and not same_head:  # the session sits in another repo: look at worktrees and siblings
+        same_head = [r for r in nearby_roots(roots, cwd) if head_of(r) == reviewed_head]
     # The repos this review was about; when REVIEWED cannot be used, any of them might be.
     subjects = same_head or ([] if reviewed_fp else roots)
     match = []
