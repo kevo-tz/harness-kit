@@ -31,7 +31,7 @@ Requires `git`, `jq`, `python3`.
 ./install.sh --uninstall --global  # or --uninstall /path/to/repo
 ```
 
-The installer is idempotent. It backs up a file only when it is about to change it, so a re-run that changes nothing leaves no `.bak-*` files. Globally it sets, only if unset: `model: sonnet`, `advisorModel: opus`, `permissions.defaultMode: auto` (auto mode is user-settings only, so per-repo installs skip it).
+The installer is idempotent. It backs up a file only when it is about to change it, so a re-run that changes nothing leaves no `.bak-*` files. Globally it sets, only if unset: `model: sonnet`, `advisorModel: opus`, `permissions.defaultMode: auto`. A per-repo install sets none of them. Repo settings override the user's own, so they would change the model for everyone who opens the repo. It writes only the hooks. Older per-repo installs set `model` and `advisorModel`; a re-run leaves those keys alone, so remove them by hand if you don't want them.
 
 ## Day to day
 

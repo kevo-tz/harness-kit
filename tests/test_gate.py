@@ -190,6 +190,7 @@ class Install(unittest.TestCase):
         self.assertEqual(self.backups(), first, "a re-run that changes nothing must not add backups")
         s = self.settings()
         self.assertEqual(s["model"], "opus")  # existing values are kept
+        self.assertEqual((s["advisorModel"], s["permissions"]["defaultMode"]), ("opus", "auto"))
         self.assertEqual(len(s["hooks"]["PreToolUse"]), 2)
         self.assertEqual(len(s["hooks"]["SubagentStop"]), 1)
         with open(os.path.join(self.cfg, "CLAUDE.md")) as f:
@@ -208,6 +209,21 @@ class Install(unittest.TestCase):
             f.write("# Mine\n")
         self.install(repo)
         self.install(repo)
+        claude = os.path.join(repo, ".claude")
+        self.assertEqual([f for f in os.listdir(claude) if ".bak-" in f], [], "a file it created is not backed up")
+        self.assertEqual(oct(os.stat(os.path.join(claude, "settings.json")).st_mode & 0o777), "0o644")
+        with open(os.path.join(claude, "settings.json")) as f:
+            self.assertEqual(list(json.load(f)), ["hooks"], "no model or permission keys in a repo")
+        # An existing empty settings file keeps its mode and its backup holds the original (empty) content.
+        settings = os.path.join(claude, "settings.json")
+        open(settings, "w").close()
+        os.chmod(settings, 0o640)
+        self.install(repo)
+        self.assertEqual(oct(os.stat(settings).st_mode & 0o777), "0o640")
+        baks = [os.path.join(claude, f) for f in os.listdir(claude) if f.startswith("settings.json.bak-")]
+        self.assertEqual([os.path.getsize(b) for b in baks], [0])
+        for b in baks:
+            os.remove(b)
         with open(os.path.join(repo, "CLAUDE.md")) as f:
             text = f.read()
         self.assertTrue(text.startswith("# Mine\n"))
