@@ -2,8 +2,9 @@
 """harness-kit: skeptic-gated git commits for Claude Code.
 
 Subcommands:
-  gate     PreToolUse hook (Bash, Edit, Write). Blocks `git commit` unless the
-           pending change was approved, and blocks Claude from forging approval.
+  gate     PreToolUse hook (Bash, Edit, Write). Blocks `git commit` and
+           `git commit-tree` unless the pending change was approved, or when the
+           target repo cannot be told; blocks Claude from forging approval.
   record   SubagentStop hook. When the `skeptic` agent ends with
            `VERDICT: approved` and its REVIEWED fingerprint still matches the
            working tree, approval is recorded for exactly that change. A
@@ -18,7 +19,7 @@ Subcommands:
   hash     Print the fingerprint of the pending change (the skeptic runs this).
   approve  Human override: approve the current change by hand. Run it in your
            own terminal; Claude is blocked from running it.
-  status   Say whether the current change is approved.
+  status   Say whether the current change is approved, with both fingerprints.
 
 The fingerprint is HEAD + the tree that `git add -A` would produce, computed in
 a throwaway index. It ignores what is staged, so `git add` after approval keeps
@@ -44,13 +45,13 @@ SELF = "harness-kit.py"
 OPTS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 BUILTINS = {"status", "diff", "log", "show", "add", "rm", "mv", "restore", "branch", "switch",
             "checkout", "fetch", "pull", "push", "rev-parse", "ls-files", "grep", "blame", "config",
-            "stash", "tag", "remote", "init", "clone", "reset", "worktree", "merge", "rebase"}
+            "stash", "tag", "remote", "init", "clone", "reset", "worktree", "merge", "rebase", "ls-tree",
+            "cat-file", "rev-list", "describe", "show-ref", "for-each-ref", "merge-base", "help", "version"}
 
 
 def log(text):
     """One line per hook call in ~/.claude/harness-kit.log (HARNESS_KIT_LOG overrides the path), so a hook that
     seems not to fire can be told from one that fired and recorded nothing. Never holds message content."""
-    import time
     path = os.environ.get("HARNESS_KIT_LOG") or os.path.expanduser("~/.claude/harness-kit.log")
     try:
         with open(path, "a") as f:
@@ -116,42 +117,98 @@ def clear_marker(root):
 
 # ---------------------------------------------------------------- command parsing
 
+COMMIT_SUBS = {"commit", "commit-tree"}  # commit-tree writes a commit object from any tree, unreviewed
+
+
+def _join(base, path):
+    """`path` resolved against `base`, or None when either is unknown: a shell variable, `-`, `~user`."""
+    if base is None or "$" in path or path == "-":
+        return None
+    path = os.path.expanduser(path)
+    return None if path.startswith("~") else os.path.normpath(os.path.join(base, path))
+
+
 def git_commits(cmd, cwd):
-    """Yield the directory of every `git commit` (or alias of it) in a shell command.
+    """Yield the directory of every `git commit` (or alias of it, or `commit-tree`) in a shell command.
+    The directory is None when it cannot be told, and the gate then blocks.
 
     Deliberately loose: quotes, $( ), backticks and parens are flattened so that
     `sh -c "git commit"` and `(cd x && git commit)` are still seen. `cd DIR` is
-    tracked across `;`/`&&` so the right repo gets checked.
+    tracked across `;`/`&&` so the right repo gets checked; a `cd` to a place that
+    cannot be worked out (`cd "$X"`, `cd -`, `cd $(…)`) makes the directory unknown.
+    `--git-dir`, `--work-tree`, `GIT_DIR=` and `GIT_WORK_TREE=` point git at another
+    repo, so they make it unknown too.
     """
     text = re.sub(r"\$\(|[`\"'(){}]", " ", cmd.replace("\\\n", " "))
+    redirected = re.search(r"\bGIT_(DIR|WORK_TREE)=", text)
     for seg in re.split(r"[;&|\n]+", text):
         toks = seg.split()
-        if len(toks) >= 2 and toks[0] in ("cd", "pushd"):
-            cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
+        if toks and toks[0] in ("cd", "pushd"):
+            if len(toks) == 1:
+                cwd = os.path.expanduser("~")
+            elif toks[1] not in ("-P", "-L", "--"):
+                cwd = _join(cwd, toks[1])
+            else:
+                cwd = _join(cwd, toks[2]) if len(toks) > 2 else os.path.expanduser("~")
             continue
         for i, tok in enumerate(toks):
             if os.path.basename(tok) != "git":
                 continue
-            cdir, inline_alias, j = cwd, False, i + 1
+            cdir, inline_alias, j = (None if redirected else cwd), False, i + 1
             while j < len(toks) and toks[j].startswith("-"):
                 opt = toks[j]
                 j += 1
+                name = opt.split("=", 1)[0]
+                if name in ("--git-dir", "--work-tree"):
+                    cdir = None
                 if opt in OPTS_WITH_ARG and j < len(toks):
                     if opt == "-C":
-                        cdir = os.path.join(cdir, os.path.expanduser(toks[j]))
+                        cdir = _join(cdir, toks[j])
                     elif opt == "-c" and toks[j].startswith("alias."):
                         inline_alias = True
                     j += 1
             if j >= len(toks):
                 continue
             sub = toks[j]
-            if sub == "commit" or inline_alias or (sub not in BUILTINS and _alias_commits(sub, cdir)):
+            if sub in COMMIT_SUBS or inline_alias:
                 yield cdir
+            elif sub not in BUILTINS and (cdir is None or _alias_commits(sub, cdir)):
+                yield cdir  # with the repo unknown, its aliases are too: treat a non-builtin as a possible commit
 
 
 def _alias_commits(sub, cwd):
     alias = git(["config", "--get", f"alias.{sub}"], cwd if os.path.isdir(cwd) else None, check=False)
     return bool(re.search(r"\bcommit\b", alias))
+
+
+# Readers with no option that writes a file or runs a program. git, rg (--pre, -z), less (-o) and file (-C) are
+# left out on purpose: each has a way to run a program or write a file, and option parsing (abbreviations,
+# bundled short flags, config pagers) makes those hard to rule out one by one.
+READERS = {"grep", "egrep", "fgrep", "cat", "head", "tail", "ls", "wc", "stat", "echo"}
+
+
+def _reads_only(cmd):
+    """True when a command that names the marker only reads: every segment starts with a reader from an allowlist
+    and nothing redirects or substitutes. Anything else (python -c, dd, tee, sed -i, git, ...) counts as a write."""
+    cmd = re.sub(r"(?<![\w>&])[12]?>\s*/dev/null(?![\w/.\"'\\-])|(?<![\w>&])2>&1(?![\w\"'\\])", " ",
+                 cmd)  # silencing output is fine
+    if re.search(r"[<>`]|\$\(", cmd):
+        return False
+    for seg in re.split(r"&&|\|\||[;&|\n]", cmd):
+        toks = seg.split()
+        if toks and toks[0] not in READERS:
+            return False
+    return True
+
+
+def _targets_marker(tin, cwd):
+    for key in ("file_path", "notebook_path", "path"):
+        path = tin.get(key)
+        if isinstance(path, str) and path:
+            full = os.path.join(cwd, os.path.expanduser(path))
+            if MARKER in (os.path.basename(path.rstrip("/")), os.path.basename(os.path.realpath(full))):
+                return True
+    return False
 
 
 def block(msg):
@@ -169,17 +226,24 @@ def gate(data):
     cwd = data.get("cwd") or os.getcwd()
 
     if tool != "Bash":
-        # Edit / Write / NotebookEdit: only guard the approval marker.
-        if MARKER in json.dumps(tin):
+        # Edit / Write / MultiEdit / NotebookEdit: only guard the approval marker file itself, so that
+        # files merely mentioning its name (this hook, its tests, docs) can still be edited.
+        if _targets_marker(tin, cwd):
             return block("BLOCKED: the skeptic approval marker is written by the harness-kit hook, not by you.")
         return 0
 
     cmd = tin.get("command", "")
-    if MARKER in cmd or re.search(re.escape(SELF) + r"\S*\s+approve\b", cmd):
+    if not isinstance(cmd, str):
+        cmd = json.dumps(cmd)
+    if (MARKER in cmd and not _reads_only(cmd)) or re.search(re.escape(SELF) + r"\S*\s+approve\b", cmd):
         return block("BLOCKED: approval comes from the skeptic subagent (recorded by a hook) or from the user. "
                      "Do not write the marker or run `harness-kit.py approve` yourself.")
 
     for cdir in git_commits(cmd, cwd):
+        if cdir is None or not os.path.isdir(cdir):
+            return block("BLOCKED: harness-kit cannot tell which repository this `git commit` would run in "
+                         "(a shell variable, `cd -`, `$( )`, --git-dir/--work-tree, GIT_DIR or a folder that "
+                         "does not exist yet). Run the commit with a plain path from inside the repo.")
         root = repo_root(cdir)
         if not root:
             continue
@@ -423,7 +487,14 @@ def main():
                 return block("BLOCKED: harness-kit could not parse the hook input; refusing a possible commit.")
             return 0
         if sub == "gate":
-            return gate(data)
+            try:
+                return gate(data)
+            except Exception as e:  # a crashed hook does not block, so fail closed on anything like a commit
+                log(f"gate crashed: {type(e).__name__}: {e}")
+                if "commit" in raw:
+                    return block(f"BLOCKED: harness-kit crashed while checking this command ({e}); "
+                                 "refusing a possible commit.")
+                return 0
         try:
             return record(data)
         except Exception as e:  # fail closed: nothing is approved, and the log says why
@@ -450,7 +521,14 @@ def main():
             write_marker(root, fp)
             print(f"approved {fp.split(':')[1][:12]} in {root}")
         else:
-            print("approved" if is_approved(root) else "NOT approved")
+            fp = fingerprint(root)
+            try:
+                with open(git_path(root, MARKER)) as f:
+                    recorded = f.read().strip() or "(empty)"
+            except FileNotFoundError:
+                recorded = "(none)"
+            print("approved" if recorded == fp else "NOT approved")
+            print(f"  repo:     {root}\n  current:  {fp}\n  approved: {recorded}")
         return 0
 
     print(__doc__.strip(), file=sys.stderr)
